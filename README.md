@@ -1,5 +1,7 @@
 # PAWS • CARE • HOME — Pet Adoption Shelter Management System
 
+**Live Website:** [https://nikita-alt368-paws-care-home-app-zw9pd0.streamlit.app](https://nikita-alt368-paws-care-home-app-zw9pd0.streamlit.app)
+
 A 100% pure Python web application built with **Streamlit** and **SQLite3**, featuring separate **User** and **Admin** login portals with strict Role-Based Access Control (RBAC).
 
 **Submitted by:** Nikita Bhutia (R56454) & Jatin Sharma (R55730)  
