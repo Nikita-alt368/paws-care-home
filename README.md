@@ -4,9 +4,6 @@
 
 A 100% pure Python web application built with **Streamlit** and **SQLite3**, featuring separate **User** and **Admin** login portals with strict Role-Based Access Control (RBAC).
 
-**Submitted by:** Nikita Bhutia (R56454) & Jatin Sharma (R55730)  
-**Submitted to:** Atul Sir
-
 ---
 
 ## Features
