@@ -283,8 +283,8 @@ def set_admin_password(new_password, from_secret=False):
                 return True  # Secret has not changed; keep any UI password update intact
 
         cursor.execute(
-            "SELECT user_id, password_hash FROM USERS WHERE username = ? AND role = 'admin'",
-            (DEFAULT_ADMIN_USERNAME,),
+            "SELECT user_id, password_hash FROM USERS WHERE role = 'admin' "
+            "ORDER BY created_at ASC, user_id ASC LIMIT 1"
         )
         row = cursor.fetchone()
         if row and not verify_password(new_password, row["password_hash"]):
@@ -301,16 +301,189 @@ def set_admin_password(new_password, from_secret=False):
 
 
 def is_admin_using_default_password():
-    """Returns True only if the default 'admin' account still uses 'admin123'."""
+    """Returns True if any admin account still uses the default 'admin123' password."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT password_hash FROM USERS WHERE role = 'admin'")
+        rows = cursor.fetchall()
+        return any(verify_password("admin123", r["password_hash"]) for r in rows)
+    finally:
+        conn.close()
+
+
+def update_admin_account(user_id, new_username, new_full_name, new_phone, new_email, actor_role="admin"):
+    """Admin-only: updates an admin account's username, full name, phone, and email."""
+    allowed, err = _require_admin(actor_role)
+    if not allowed:
+        return False, err, None
+
+    ok, val_err = validate_username(new_username)
+    if not ok:
+        return False, val_err, None
+
+    ok, val_err = validate_adopter_inputs(new_full_name, new_phone, new_email)
+    if not ok:
+        return False, val_err, None
+
+    clean_username = new_username.strip().lower()
+    clean_name = new_full_name.strip()
+    clean_phone = re.sub(r"[\s\-\(\)\+]", "", str(new_phone))
+    clean_email = new_email.strip().lower()
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute(
-            "SELECT password_hash FROM USERS WHERE username = ? AND role = 'admin'",
-            (DEFAULT_ADMIN_USERNAME,),
+            "SELECT user_id, role FROM USERS WHERE user_id = ?",
+            (user_id,),
         )
-        row = cursor.fetchone()
-        return bool(row and verify_password("admin123", row["password_hash"]))
+        target = cursor.fetchone()
+        if not target or target["role"] != "admin":
+            return False, "Admin account not found.", None
+
+        cursor.execute(
+            "SELECT 1 FROM USERS WHERE username = ? AND user_id != ?",
+            (clean_username, user_id),
+        )
+        if cursor.fetchone():
+            return False, f"Username '{clean_username}' is already taken. Choose another.", None
+
+        cursor.execute("""
+            UPDATE USERS
+            SET username = ?, full_name = ?, phone = ?, email = ?
+            WHERE user_id = ?
+        """, (clean_username, clean_name, clean_phone, clean_email, user_id))
+        conn.commit()
+
+        cursor.execute("SELECT * FROM USERS WHERE user_id = ?", (user_id,))
+        updated = _sanitize_user_row(cursor.fetchone())
+        return True, f"Admin account updated! Your login username is now '@{clean_username}'.", updated
+    except sqlite3.Error as e:
+        conn.rollback()
+        return False, f"Database error updating admin account: {e}", None
+    finally:
+        conn.close()
+
+
+def create_admin_account(
+    username, full_name, phone, email, password, confirm_password, actor_role="admin"
+):
+    """Admin-only: creates an additional Administrator account."""
+    allowed, err = _require_admin(actor_role)
+    if not allowed:
+        return False, err, None
+
+    ok, val_err = validate_username(username)
+    if not ok:
+        return False, val_err, None
+
+    ok, val_err = validate_adopter_inputs(full_name, phone, email)
+    if not ok:
+        return False, val_err, None
+
+    ok, val_err = validate_password(password)
+    if not ok:
+        return False, val_err, None
+
+    if password != confirm_password:
+        return False, "Passwords do not match. Please re-enter them carefully.", None
+
+    clean_username = username.strip().lower()
+    clean_name = full_name.strip()
+    clean_phone = re.sub(r"[\s\-\(\)\+]", "", str(phone))
+    clean_email = email.strip().lower()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT 1 FROM USERS WHERE username = ?", (clean_username,))
+        if cursor.fetchone():
+            return False, f"Username '{clean_username}' is already taken. Choose another.", None
+
+        admin_id = _next_id(cursor, "USR", "USERS", "user_id")
+        cursor.execute("""
+            INSERT INTO USERS (
+                user_id, username, full_name, email, phone,
+                password_hash, role, adopter_id, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'admin', NULL, ?)
+        """, (
+            admin_id,
+            clean_username,
+            clean_name,
+            clean_email,
+            clean_phone,
+            hash_password(password),
+            now,
+        ))
+        conn.commit()
+        cursor.execute("SELECT * FROM USERS WHERE user_id = ?", (admin_id,))
+        return (
+            True,
+            f"New Admin account created for '{clean_name}' with username '@{clean_username}'!",
+            _sanitize_user_row(cursor.fetchone()),
+        )
+    except sqlite3.Error as e:
+        conn.rollback()
+        return False, f"Database error creating admin account: {e}", None
+    finally:
+        conn.close()
+
+
+def get_all_admins(actor_role="admin"):
+    """Admin-only: returns all Administrator accounts (without password hashes)."""
+    allowed, err = _require_admin(actor_role)
+    if not allowed:
+        return []
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT user_id, username, full_name, email, phone, role, created_at
+        FROM USERS
+        WHERE role = 'admin'
+        ORDER BY created_at ASC, user_id ASC
+    """)
+    admins = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+    return admins
+
+
+def delete_admin_account(target_user_id, actor_user_id, actor_role="admin"):
+    """
+    Admin-only: removes another Admin account.
+    Safety checks: cannot delete yourself or the last remaining Admin.
+    """
+    allowed, err = _require_admin(actor_role)
+    if not allowed:
+        return False, err
+
+    if target_user_id == actor_user_id:
+        return False, "You cannot remove the Admin account you are currently signed in with."
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT COUNT(*) FROM USERS WHERE role = 'admin'")
+        if cursor.fetchone()[0] <= 1:
+            return False, "Cannot remove the last remaining Admin account."
+
+        cursor.execute(
+            "SELECT username, role FROM USERS WHERE user_id = ?",
+            (target_user_id,),
+        )
+        target = cursor.fetchone()
+        if not target or target["role"] != "admin":
+            return False, "Admin account not found."
+
+        cursor.execute("DELETE FROM USERS WHERE user_id = ?", (target_user_id,))
+        conn.commit()
+        return True, f"Admin account '@{target['username']}' has been removed."
+    except sqlite3.Error as e:
+        conn.rollback()
+        return False, f"Database error removing admin account: {e}"
     finally:
         conn.close()
 
