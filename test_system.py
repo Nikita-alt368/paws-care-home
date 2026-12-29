@@ -261,8 +261,25 @@ def run_tests():
         assert not database.delete_admin_account(renamed["user_id"], "USR-OTHER", actor_role="admin")[0]
         print("✓ Test 16: Admin username rename, multiple admins, RBAC & delete guards passed.")
 
+        # 17. Pet Age in Years & Months + format_pet_age()
+        assert database.format_pet_age(0, 0) == "Less than 1 month"
+        assert database.format_pet_age(0, 1) == "1 month"
+        assert database.format_pet_age(0, 6) == "6 months"
+        assert database.format_pet_age(1, 0) == "1 year"
+        assert database.format_pet_age(2, 0) == "2 years"
+        assert database.format_pet_age(1, 4) == "1 yr 4 mos"
+        assert database.format_pet_age(2, 1) == "2 yrs 1 mo"
+        assert not database.add_pet("BadMo", "Dog", "Pug", 0, actor_role="admin", age_months=12)[0]
+        assert not database.add_pet("NegMo", "Dog", "Pug", 0, actor_role="admin", age_months=-1)[0]
+        ok_pup, _, pup_id = database.add_pet("Puppy", "Dog", "Beagle", 0, actor_role="admin", age_months=5)
+        assert ok_pup and database.get_pet_by_id(pup_id)["age_months"] == 5
+        assert database.update_pet(pup_id, "Puppy", "Dog", "Beagle", 1, "Available", actor_role="admin", age_months=2)[0]
+        pup = database.get_pet_by_id(pup_id)
+        assert pup["age"] == 1 and pup["age_months"] == 2
+        print("✓ Test 17: Pet age in years & months validation, storage & formatting passed.")
+
         print("\n========================================================")
-        print("ALL 16 TEST SUITES PASSED SUCCESSFULLY! (100%)")
+        print("ALL 17 TEST SUITES PASSED SUCCESSFULLY! (100%)")
         print("========================================================")
     finally:
         database.DB_PATH = original_db
