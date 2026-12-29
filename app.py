@@ -37,14 +37,57 @@ st.set_page_config(
 database.init_db()
 
 # Support Streamlit Community Cloud Secrets for custom admin password
+# (from_secret=True only applies when the secret itself changes, so password
+# changes made inside the Admin Portal are preserved across reruns.)
 try:
     if "SHELTER_ADMIN_PASSWORD" in st.secrets and st.secrets["SHELTER_ADMIN_PASSWORD"]:
         secret_pw = str(st.secrets["SHELTER_ADMIN_PASSWORD"])
         database.DEFAULT_ADMIN_PASSWORD = secret_pw
-        database.set_admin_password(secret_pw)
+        database.set_admin_password(secret_pw, from_secret=True)
 except Exception:
     # No secrets.toml present locally — fall back to environment variable / default
     pass
+
+# Pet type options and emoji placeholders for cards without an uploaded photo
+PET_TYPE_OPTIONS = ["Dog", "Cat", "Rabbit", "Bird", "Hamster", "Turtle", "Fish", "Other"]
+PET_TYPE_EMOJIS = {
+    "dog": "🐶",
+    "cat": "🐱",
+    "rabbit": "🐰",
+    "bird": "🐦",
+    "hamster": "🐹",
+    "turtle": "🐢",
+    "fish": "🐟",
+}
+
+
+def pet_emoji(species):
+    """Returns a friendly emoji matching a pet's type."""
+    return PET_TYPE_EMOJIS.get(str(species or "").strip().lower(), "🐾")
+
+
+def render_pet_cards(pets, columns_per_row=3):
+    """Renders responsive native Streamlit cards displaying each pet's photo and details."""
+    for start in range(0, len(pets), columns_per_row):
+        row_pets = pets[start:start + columns_per_row]
+        cols = st.columns(columns_per_row)
+        for col, pet in zip(cols, row_pets):
+            with col:
+                with st.container(border=True):
+                    if pet.get("photo_data"):
+                        st.image(pet["photo_data"], width="stretch")
+                    else:
+                        st.info(f"{pet_emoji(pet.get('species'))} No photo uploaded yet")
+
+                    st.markdown(f"### {pet_emoji(pet.get('species'))} {pet['name']}")
+                    st.write(f"**Special ID:** `{pet['pet_id']}`")
+                    st.write(f"**Type:** {pet['species']}")
+                    st.write(f"**Breed:** {pet['breed']}")
+                    st.write(f"**Age:** {pet['age']} year(s)")
+                    if pet["status"] == "Available":
+                        st.success("Status: Available")
+                    else:
+                        st.warning("Status: Adopted")
 
 
 def show_flash_alerts():
@@ -206,13 +249,14 @@ def page_login_portals():
                 else:
                     st.error(msg)
 
-        if database.DEFAULT_ADMIN_PASSWORD == "admin123":
+        if database.is_admin_using_default_password():
             with st.expander("Default Admin Login Info (For Local / Project Demo)"):
                 st.write(f"**Username:** `{database.DEFAULT_ADMIN_USERNAME}`")
                 st.write("**Password:** `admin123`")
                 st.caption(
-                    "Security Tip: Before publishing publicly, set a strong "
-                    "`SHELTER_ADMIN_PASSWORD` in Streamlit Secrets or environment variables."
+                    "Security Tip: Sign in and change this immediately from "
+                    "**Change Password** in the Admin sidebar (or set `SHELTER_ADMIN_PASSWORD` "
+                    "in Streamlit Secrets)."
                 )
 
     st.divider()
@@ -244,11 +288,17 @@ def page_search_pets():
     st.subheader(f"Search Results ({len(results)} found)")
 
     if results:
-        df = pd.DataFrame(results)[
-            ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
-        ]
-        df.columns = ["Pet ID", "Name", "Species", "Breed", "Age (Yrs)", "Status", "Registered On"]
-        st.dataframe(df, width="stretch", hide_index=True)
+        card_tab, table_tab = st.tabs(["🖼️ Photo Cards", "📊 Table View"])
+        with card_tab:
+            render_pet_cards(results, columns_per_row=3)
+        with table_tab:
+            df = pd.DataFrame(results)[
+                ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
+            ]
+            df.columns = [
+                "Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status", "Registered On"
+            ]
+            st.dataframe(df, width="stretch", hide_index=True)
     else:
         st.warning("No pets match your search criteria. Try a different keyword or status.")
 
@@ -320,31 +370,65 @@ def page_admin_dashboard():
 
 
 def page_admin_add_pet():
-    """Admin-only form to register a new pet."""
+    """Admin-only page to add a new pet with Photo, Special ID, Type, Breed, and Age."""
     if not require_role("admin"):
         return
 
     st.title("➕ Add a New Pet")
-    st.caption("Admin-Only Module • New pets default to status **Available**.")
+    st.caption(
+        "Admin-Only Module • Upload a photo, set Type, Breed, Age, and an optional Special ID "
+        "(leave blank to auto-generate by type, e.g. `DOG-1001`, `CAT-1001`)."
+    )
     st.divider()
     show_flash_alerts()
+
+    # Keep Pet Type and Photo Upload outside the form so users get instant live preview
+    # and instant "Other" custom type input.
+    top_c1, top_c2 = st.columns(2)
+    with top_c1:
+        species_choice = st.selectbox("Pet Type (Species) *", PET_TYPE_OPTIONS)
+        custom_species = ""
+        if species_choice == "Other":
+            custom_species = st.text_input("Specify Custom Pet Type *", placeholder="e.g., Guinea Pig")
+        preview_type = custom_species.strip() if species_choice == "Other" else species_choice
+        prefix_hint = database.get_special_id_prefix(preview_type or "PET")
+        st.caption(f"Auto Special ID format for this type: **`{prefix_hint}-1001`**")
+
+    with top_c2:
+        uploaded_photo = st.file_uploader(
+            "Pet Photo (JPG, PNG, WEBP — max 5 MB)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="add_pet_photo",
+        )
+        if uploaded_photo is not None:
+            st.image(uploaded_photo.getvalue(), caption="Photo Preview", width=220)
 
     with st.form("form_add_pet", clear_on_submit=True):
         c1, c2 = st.columns(2)
         with c1:
             name = st.text_input("Pet Name *", placeholder="e.g., Bella, Milo, Rocky")
-            species_choice = st.selectbox("Species *", ["Dog", "Cat", "Rabbit", "Bird", "Other"])
-            custom_species = ""
-            if species_choice == "Other":
-                custom_species = st.text_input("Specify Species *", placeholder="e.g., Hamster")
-        with c2:
             breed = st.text_input("Breed *", placeholder="e.g., Golden Retriever, Persian")
+        with c2:
             age = st.number_input("Age (years) *", min_value=0, max_value=50, value=1, step=1)
+            custom_pet_id = st.text_input(
+                "Special ID (Optional)",
+                placeholder=f"Leave blank for auto (e.g., {prefix_hint}-1001)",
+                help="3–20 characters: letters, numbers, '-' or '_'. Must be unique.",
+            )
 
         if st.form_submit_button("🐾 Save Pet Record", type="primary"):
             final_species = custom_species.strip() if species_choice == "Other" else species_choice
+            photo_bytes = uploaded_photo.getvalue() if uploaded_photo is not None else None
+            photo_mime = uploaded_photo.type if uploaded_photo is not None else None
             ok, msg, _ = database.add_pet(
-                name, final_species, breed, age, actor_role=current_role()
+                name,
+                final_species,
+                breed,
+                age,
+                actor_role=current_role(),
+                custom_pet_id=custom_pet_id,
+                photo_bytes=photo_bytes,
+                photo_mime=photo_mime,
             )
             if ok:
                 flash_and_rerun("success", msg)
@@ -353,12 +437,12 @@ def page_admin_add_pet():
 
 
 def page_admin_view_update_pets():
-    """Admin-only page to filter pets and edit details or adoption status."""
+    """Admin-only page to view pet photo cards/table and edit details or photos."""
     if not require_role("admin"):
         return
 
     st.title("📋 View & Update Pets")
-    st.caption("Admin-Only Module • Edit pet profiles or manually update availability status.")
+    st.caption("Admin-Only Module • Edit pet profiles, status, or photos.")
     st.divider()
     show_flash_alerts()
 
@@ -369,16 +453,22 @@ def page_admin_view_update_pets():
 
     st.subheader(f"🐾 Registered Pets ({len(pets)})")
     if pets:
-        df = pd.DataFrame(pets)[
-            ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
-        ]
-        df.columns = ["Pet ID", "Name", "Species", "Breed", "Age (Yrs)", "Status", "Registered On"]
-        st.dataframe(df, width="stretch", hide_index=True)
+        card_tab, table_tab = st.tabs(["🖼️ Photo Cards", "📊 Table View"])
+        with card_tab:
+            render_pet_cards(pets, columns_per_row=3)
+        with table_tab:
+            df = pd.DataFrame(pets)[
+                ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
+            ]
+            df.columns = [
+                "Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status", "Registered On"
+            ]
+            st.dataframe(df, width="stretch", hide_index=True)
     else:
         st.info(f"No pets found with status '{status_filter}'.")
 
     st.divider()
-    st.subheader("✏️ Update Pet Details")
+    st.subheader("✏️ Update Pet Details & Photo")
     all_pets = database.get_all_pets()
     if not all_pets:
         st.caption("No pets available to edit.")
@@ -392,11 +482,32 @@ def page_admin_view_update_pets():
     pet_data = database.get_pet_by_id(pet_map[selected_label])
 
     if pet_data:
+        img_c1, img_c2 = st.columns([1, 2])
+        with img_c1:
+            if pet_data.get("photo_data"):
+                st.image(pet_data["photo_data"], caption=f"Current Photo ({pet_data['pet_id']})", width="stretch")
+            else:
+                st.info(f"{pet_emoji(pet_data['species'])} No photo yet")
+        with img_c2:
+            new_photo = st.file_uploader(
+                "Upload New Photo to Replace (JPG, PNG, WEBP — max 5 MB)",
+                type=["jpg", "jpeg", "png", "webp"],
+                key=f"upd_photo_{pet_data['pet_id']}",
+            )
+            if new_photo is not None:
+                st.image(new_photo.getvalue(), caption="New Photo Preview", width=180)
+            remove_photo = st.checkbox(
+                "Remove current photo",
+                value=False,
+                disabled=not bool(pet_data.get("photo_data")),
+                key=f"rem_photo_{pet_data['pet_id']}",
+            )
+
         with st.form("form_update_pet"):
             c1, c2 = st.columns(2)
             with c1:
                 edit_name = st.text_input("Pet Name *", value=pet_data["name"])
-                edit_species = st.text_input("Species *", value=pet_data["species"])
+                edit_species = st.text_input("Pet Type (Species) *", value=pet_data["species"])
                 edit_breed = st.text_input("Breed *", value=pet_data["breed"])
             with c2:
                 edit_age = st.number_input(
@@ -408,6 +519,8 @@ def page_admin_view_update_pets():
                 )
 
             if st.form_submit_button("💾 Update Pet", type="primary"):
+                photo_bytes = new_photo.getvalue() if new_photo is not None else None
+                photo_mime = new_photo.type if new_photo is not None else None
                 ok, msg = database.update_pet(
                     pet_data["pet_id"],
                     edit_name,
@@ -416,6 +529,9 @@ def page_admin_view_update_pets():
                     edit_age,
                     edit_status,
                     actor_role=current_role(),
+                    photo_bytes=photo_bytes,
+                    photo_mime=photo_mime,
+                    remove_photo=remove_photo,
                 )
                 if ok:
                     flash_and_rerun("success", msg)
@@ -566,8 +682,13 @@ def page_admin_staff_review():
         )
         for req in pending:
             req_id = req["request_id"]
-            with st.container():
-                col_info, col_btn = st.columns([3, 1])
+            with st.container(border=True):
+                col_img, col_info, col_btn = st.columns([1, 2.5, 1])
+                with col_img:
+                    if req.get("pet_photo_data"):
+                        st.image(req["pet_photo_data"], width="stretch")
+                    else:
+                        st.info(f"{pet_emoji(req.get('species'))} No photo")
                 with col_info:
                     st.markdown(f"#### 📄 {req_id}")
                     st.write(
@@ -584,7 +705,6 @@ def page_admin_staff_review():
                     if st.button("❌ Reject", key=f"reject_{req_id}", width="stretch"):
                         ok, msg = database.reject_request(req_id, actor_role=current_role())
                         flash_and_rerun("info" if ok else "error", msg)
-                st.divider()
 
     st.subheader("🔍 Review by Request ID")
     all_reqs = database.get_all_requests(actor_role=current_role())
@@ -672,6 +792,39 @@ def page_admin_users():
         st.info("No accounts found.")
 
 
+def page_admin_change_password():
+    """Admin-only page to securely change the Administrator password."""
+    if not require_role("admin"):
+        return
+
+    user = current_user()
+    st.title("🔐 Change Admin Password")
+    st.caption(
+        f"Updating password for Administrator account **`@{user['username']}`**. "
+        "Password changes stay saved in the database across page reruns."
+    )
+    st.divider()
+    show_flash_alerts()
+
+    with st.form("form_change_admin_password", clear_on_submit=True):
+        cur_pw = st.text_input("Current Password *", type="password", placeholder="Enter current password")
+        new_pw = st.text_input("New Password (min 6 characters) *", type="password", placeholder="Enter new password")
+        confirm_pw = st.text_input("Confirm New Password *", type="password", placeholder="Re-enter new password")
+
+        if st.form_submit_button("🔒 Update Admin Password", type="primary"):
+            ok, msg = database.change_password(user["user_id"], cur_pw, new_pw, confirm_pw)
+            if ok:
+                flash_and_rerun("success", msg)
+            else:
+                st.error(msg)
+
+    st.info(
+        "💡 **Tip for Live Hosting (Streamlit Community Cloud):** For a permanent password "
+        "that survives cloud restarts/sleep, also set `SHELTER_ADMIN_PASSWORD` in "
+        "**Manage app → ⋮ → Settings → Secrets**."
+    )
+
+
 # =============================================================================
 # 5. USER (ADOPTER) PAGES — STRICTLY VIEW / SEARCH / OWN REQUESTS ONLY
 # =============================================================================
@@ -701,15 +854,13 @@ def page_user_dashboard():
     st.subheader("🐶 Available Pets Waiting for a Home")
     available = database.get_all_pets(status_filter="Available")
     if available:
-        df = pd.DataFrame(available)[["pet_id", "name", "species", "breed", "age", "status"]].head(8)
-        df.columns = ["Pet ID", "Name", "Species", "Breed", "Age (Yrs)", "Status"]
-        st.dataframe(df, width="stretch", hide_index=True)
+        render_pet_cards(available[:6], columns_per_row=3)
     else:
         st.caption("No pets are currently available for adoption. Check back soon!")
 
 
 def page_user_browse_pets():
-    """Read-only pet catalog for Users (no Add or Update controls)."""
+    """Read-only pet catalog for Users showing photos, Special ID, Type, Breed, and Age."""
     st.title("🐶 Browse Pets")
     st.caption("View-Only Catalog • Only Administrators can add or update pet records.")
     st.divider()
@@ -721,9 +872,13 @@ def page_user_browse_pets():
 
     st.subheader(f"Pets Listed ({len(pets)})")
     if pets:
-        df = pd.DataFrame(pets)[["pet_id", "name", "species", "breed", "age", "status"]]
-        df.columns = ["Pet ID", "Name", "Species", "Breed", "Age (Yrs)", "Status"]
-        st.dataframe(df, width="stretch", hide_index=True)
+        card_tab, table_tab = st.tabs(["🖼️ Photo Cards", "📊 Table View"])
+        with card_tab:
+            render_pet_cards(pets, columns_per_row=3)
+        with table_tab:
+            df = pd.DataFrame(pets)[["pet_id", "name", "species", "breed", "age", "status"]]
+            df.columns = ["Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status"]
+            st.dataframe(df, width="stretch", hide_index=True)
     else:
         st.info(f"No pets found with status '{status_filter}'.")
 
@@ -747,16 +902,32 @@ def page_user_request_adoption():
         return
 
     pet_map = {
-        f"{p['pet_id']} — {p['name']} ({p['species']}, {p['breed']}, {p['age']} yrs)": p["pet_id"]
+        f"{p['pet_id']} — {p['name']} ({p['species']}, {p['breed']}, {p['age']} yrs)": p
         for p in available_pets
     }
 
+    selected_label = st.selectbox("Select an Available Pet *", list(pet_map.keys()))
+    chosen_pet = pet_map[selected_label]
+
+    with st.container(border=True):
+        pc1, pc2 = st.columns([1, 2])
+        with pc1:
+            if chosen_pet.get("photo_data"):
+                st.image(chosen_pet["photo_data"], width="stretch")
+            else:
+                st.info(f"{pet_emoji(chosen_pet['species'])} No photo uploaded yet")
+        with pc2:
+            st.markdown(f"### {pet_emoji(chosen_pet['species'])} {chosen_pet['name']}")
+            st.write(f"**Special ID:** `{chosen_pet['pet_id']}`")
+            st.write(f"**Type:** {chosen_pet['species']}")
+            st.write(f"**Breed:** {chosen_pet['breed']}")
+            st.write(f"**Age:** {chosen_pet['age']} year(s)")
+
     with st.form("form_user_adoption_request"):
-        selected_label = st.selectbox("Select an Available Pet *", list(pet_map.keys()))
         st.caption("Note: Duplicate pending requests for the same pet are automatically blocked.")
         if st.form_submit_button("🐾 Submit Adoption Request", type="primary"):
             ok, msg, _ = database.submit_adoption_request(
-                pet_map[selected_label],
+                chosen_pet["pet_id"],
                 adopter_id,
                 actor_role="user",
                 actor_adopter_id=adopter_id,
@@ -825,6 +996,19 @@ def page_user_profile():
             else:
                 st.error(msg)
 
+    st.divider()
+    st.subheader("🔐 Change Password")
+    with st.form("form_user_change_password", clear_on_submit=True):
+        cur_pw = st.text_input("Current Password *", type="password")
+        new_pw = st.text_input("New Password (min 6 chars) *", type="password")
+        confirm_pw = st.text_input("Confirm New Password *", type="password")
+        if st.form_submit_button("🔒 Update Password"):
+            ok, msg = database.change_password(user["user_id"], cur_pw, new_pw, confirm_pw)
+            if ok:
+                flash_and_rerun("success", msg)
+            else:
+                st.error(msg)
+
 
 # =============================================================================
 # 6. MAIN ROUTER
@@ -859,6 +1043,7 @@ def main():
             "Staff Review (Approve/Reject)",
             "Adoption History",
             "Registered Accounts",
+            "Change Password",
         ]
         choice = st.sidebar.radio("Admin Menu:", admin_menu, key="nav_admin")
     else:
@@ -896,6 +1081,7 @@ def main():
             "Staff Review (Approve/Reject)": page_admin_staff_review,
             "Adoption History": page_admin_adoption_history,
             "Registered Accounts": page_admin_users,
+            "Change Password": page_admin_change_password,
         }
     else:
         routes = {
