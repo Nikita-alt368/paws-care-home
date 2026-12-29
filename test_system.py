@@ -102,17 +102,17 @@ def run_tests():
         )[0]
         print("✓ Test 7: RBAC blocked User from all Admin-only actions & impersonation.")
 
-        # 8. Admin Pet Add / Update / Search
+        # 8. Admin Pet Add (type-based Special ID) / Update / Search
         assert not database.add_pet("Bad", "Dog", "Beagle", -2, actor_role="admin")[0]
         assert not database.add_pet("   ", "Dog", "Beagle", 2, actor_role="admin")[0]
         ok_p, _, new_pet_id = database.add_pet("Shadow", "Dog", "Husky", 2, actor_role="admin")
-        assert ok_p and new_pet_id == "PET-1006"
+        assert ok_p and new_pet_id == "DOG-1001"
         assert database.update_pet(
             new_pet_id, "Shadow", "Dog", "Siberian Husky", 3, "Available", actor_role="admin"
         )[0]
         assert len(database.search_pets("husky")) == 1
         assert len(database.search_pets("NoSuchBreed999")) == 0
-        print("✓ Test 8: Admin pet add, validation, update & search passed.")
+        print("✓ Test 8: Admin pet add (DOG-1001), validation, update & search passed.")
 
         # 9. User submits own request + duplicate block + competing request
         ok_r1, _, req1 = database.submit_adoption_request(
@@ -159,7 +159,55 @@ def run_tests():
         assert all("password_hash" not in u for u in all_users)
         print("✓ Test 12: User listing never exposes password hashes.")
 
-        # 13. Legacy DB migration preserves existing PET/ADOPTER/REQUEST rows
+        # 13. Custom Special ID & Pet Photo Upload / Replace / Remove
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (1200, 900), color=(120, 180, 220)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        # Invalid custom ID & invalid photo MIME
+        assert not database.add_pet("Bad", "Cat", "Indie", 1, actor_role="admin", custom_pet_id="a!")[0]
+        assert not database.add_pet(
+            "Bad", "Cat", "Indie", 1, actor_role="admin",
+            photo_bytes=b"not-an-image", photo_mime="text/plain"
+        )[0]
+        ok_sp, _, sp_id = database.add_pet(
+            "Snowy", "Cat", "Persian", 2, actor_role="admin",
+            custom_pet_id="cat-vip-01", photo_bytes=png_bytes, photo_mime="image/png"
+        )
+        assert ok_sp and sp_id == "CAT-VIP-01"
+        # Duplicate custom ID rejected
+        assert not database.add_pet(
+            "Dup", "Cat", "Siamese", 1, actor_role="admin", custom_pet_id="CAT-VIP-01"
+        )[0]
+        sp_pet = database.get_pet_by_id("CAT-VIP-01")
+        assert sp_pet["photo_data"] is not None and sp_pet["photo_mime"] == "image/jpeg"
+        # Remove photo
+        assert database.update_pet(
+            "CAT-VIP-01", "Snowy", "Cat", "Persian", 2, "Available",
+            actor_role="admin", remove_photo=True
+        )[0]
+        assert database.get_pet_by_id("CAT-VIP-01")["photo_data"] is None
+        print("✓ Test 13: Custom Special ID, photo optimize/store & remove passed.")
+
+        # 14. Admin Change Password & Secret Rerun Preservation
+        assert database.is_admin_using_default_password()
+        assert database.set_admin_password("InitSecret!1", from_secret=True)
+        assert not database.is_admin_using_default_password()
+        assert not database.change_password(admin["user_id"], "wrong", "NewPass!2", "NewPass!2")[0]
+        assert not database.change_password(admin["user_id"], "InitSecret!1", "short", "short")[0]
+        assert not database.change_password(admin["user_id"], "InitSecret!1", "NewPass!2", "Diff!2")[0]
+        assert database.change_password(admin["user_id"], "InitSecret!1", "NewPass!2", "NewPass!2")[0]
+        # Same secret rerun MUST NOT overwrite UI password change
+        assert database.set_admin_password("InitSecret!1", from_secret=True)
+        assert database.authenticate_user("admin", "NewPass!2", expected_role="admin")[0]
+        # A brand-new secret CAN still recover/override admin password
+        assert database.set_admin_password("Recovered!3", from_secret=True)
+        assert database.authenticate_user("admin", "Recovered!3", expected_role="admin")[0]
+        print("✓ Test 14: Change Password & secret rerun preservation passed.")
+
+        # 15. Legacy DB migration preserves existing PET/ADOPTER/REQUEST rows & adds photo_data
         legacy_path = os.path.join(temp_dir.name, "legacy.db")
         lc = sqlite3.connect(legacy_path)
         lc.execute("CREATE TABLE PET (pet_id TEXT PRIMARY KEY, name TEXT NOT NULL, species TEXT NOT NULL, breed TEXT NOT NULL, age INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
@@ -168,12 +216,13 @@ def run_tests():
         lc.close()
         database.DB_PATH = legacy_path
         database.init_db()
-        assert database.get_pet_by_id("PET-1001")["name"] == "LegacyDog"
+        migrated = database.get_pet_by_id("PET-1001")
+        assert migrated["name"] == "LegacyDog" and "photo_data" in migrated
         assert database.authenticate_user("admin", "admin123", expected_role="admin")[0]
-        print("✓ Test 13: Legacy DB migration preserved existing records & added USERS.")
+        print("✓ Test 15: Legacy DB migration preserved rows & added photo columns + USERS.")
 
         print("\n========================================================")
-        print("ALL 13 TEST SUITES PASSED SUCCESSFULLY! (100%)")
+        print("ALL 15 TEST SUITES PASSED SUCCESSFULLY! (100%)")
         print("========================================================")
     finally:
         database.DB_PATH = original_db
