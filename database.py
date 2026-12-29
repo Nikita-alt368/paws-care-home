@@ -12,11 +12,33 @@ Submitted to: Atul Sir
 
 import hashlib
 import hmac
+import io
 import os
 import re
 import secrets
 import sqlite3
 from datetime import datetime
+
+# Optional Pillow optimization for uploaded pet photos (bundled with Streamlit)
+try:
+    from PIL import Image, ImageOps
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+MAX_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MB upload limit
+ALLOWED_PHOTO_MIMES = ("image/jpeg", "image/png", "image/webp", "image/jpg")
+
+# Maps pet type (species) to a short prefix for Special Pet IDs
+SPECIES_ID_PREFIXES = {
+    "dog": "DOG",
+    "cat": "CAT",
+    "rabbit": "RAB",
+    "bird": "BRD",
+    "hamster": "HAM",
+    "turtle": "TUR",
+    "fish": "FSH",
+}
 
 # Portable path: works on Windows, macOS, Linux, and web cloud hosts
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -142,7 +164,24 @@ def init_db():
             age INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'Available'
                 CHECK(status IN ('Available', 'Adopted')),
+            photo_data BLOB,
+            photo_mime TEXT,
             created_at TEXT NOT NULL
+        );
+    """)
+
+    # Safe migration for existing PET tables created before photo support
+    pet_cols = {row[1] for row in cursor.execute("PRAGMA table_info(PET)").fetchall()}
+    if "photo_data" not in pet_cols:
+        cursor.execute("ALTER TABLE PET ADD COLUMN photo_data BLOB;")
+    if "photo_mime" not in pet_cols:
+        cursor.execute("ALTER TABLE PET ADD COLUMN photo_mime TEXT;")
+
+    # Table 5: SETTINGS (tracks secret password sync & UI overrides)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS SETTINGS (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
     """)
 
@@ -212,16 +251,37 @@ def init_db():
     conn.close()
 
 
-def set_admin_password(new_password):
+def _get_setting(cursor, key, default=None):
+    cursor.execute("SELECT value FROM SETTINGS WHERE key = ?", (key,))
+    row = cursor.fetchone()
+    return row[0] if row else default
+
+
+def _set_setting(cursor, key, value):
+    cursor.execute("""
+        INSERT INTO SETTINGS (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    """, (key, str(value)))
+
+
+def set_admin_password(new_password, from_secret=False):
     """
-    Ensures the default admin account uses the configured secret password
-    (used when SHELTER_ADMIN_PASSWORD is provided via Streamlit Secrets/env).
+    Ensures the default admin account uses the configured secret password.
+    When from_secret=True, the secret is applied ONLY if it is a new secret
+    value (different from the last synced secret), so password changes made
+    inside the Admin Portal are NOT overwritten on subsequent reruns.
     """
     if not new_password or len(str(new_password)) < 6:
         return False
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        secret_digest = hashlib.sha256(str(new_password).encode("utf-8")).hexdigest()
+        if from_secret:
+            last_digest = _get_setting(cursor, "last_secret_sha256")
+            if last_digest == secret_digest:
+                return True  # Secret has not changed; keep any UI password update intact
+
         cursor.execute(
             "SELECT user_id, password_hash FROM USERS WHERE username = ? AND role = 'admin'",
             (DEFAULT_ADMIN_USERNAME,),
@@ -232,10 +292,138 @@ def set_admin_password(new_password):
                 "UPDATE USERS SET password_hash = ? WHERE user_id = ?",
                 (hash_password(new_password), row["user_id"]),
             )
-            conn.commit()
+        if from_secret:
+            _set_setting(cursor, "last_secret_sha256", secret_digest)
+        conn.commit()
         return True
     finally:
         conn.close()
+
+
+def is_admin_using_default_password():
+    """Returns True only if the default 'admin' account still uses 'admin123'."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT password_hash FROM USERS WHERE username = ? AND role = 'admin'",
+            (DEFAULT_ADMIN_USERNAME,),
+        )
+        row = cursor.fetchone()
+        return bool(row and verify_password("admin123", row["password_hash"]))
+    finally:
+        conn.close()
+
+
+def change_password(user_id, current_password, new_password, confirm_password):
+    """
+    Securely changes a logged-in user's (or Admin's) password after verifying
+    the current password and validating the new password.
+    """
+    if not current_password:
+        return False, "Please enter your current password."
+
+    ok, err = validate_password(new_password)
+    if not ok:
+        return False, err
+
+    if new_password != confirm_password:
+        return False, "New password and confirmation do not match."
+
+    if new_password == current_password:
+        return False, "New password must be different from your current password."
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT user_id, role, password_hash FROM USERS WHERE user_id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return False, "Account not found."
+
+        if not verify_password(current_password, row["password_hash"]):
+            return False, "Current password is incorrect."
+
+        cursor.execute(
+            "UPDATE USERS SET password_hash = ? WHERE user_id = ?",
+            (hash_password(new_password), user_id),
+        )
+        if row["role"] == "admin":
+            _set_setting(cursor, "admin_password_changed_in_ui", "1")
+        conn.commit()
+        return True, "Password changed successfully! Use your new password next time you sign in."
+    except sqlite3.Error as e:
+        conn.rollback()
+        return False, f"Database error changing password: {e}"
+    finally:
+        conn.close()
+
+
+def get_special_id_prefix(species):
+    """Returns a 3-letter type prefix for a pet's Special ID (e.g., DOG, CAT, RAB)."""
+    key = str(species or "").strip().lower()
+    if key in SPECIES_ID_PREFIXES:
+        return SPECIES_ID_PREFIXES[key]
+    letters = re.sub(r"[^a-zA-Z]", "", key).upper()
+    if len(letters) >= 3:
+        return letters[:3]
+    return "PET"
+
+
+def validate_special_pet_id(custom_id):
+    """Validates an optional custom Special Pet ID (3–20 chars: A-Z, 0-9, -, _)."""
+    clean = str(custom_id or "").strip().upper()
+    if not clean:
+        return True, "", ""
+    if not re.match(r"^[A-Z0-9][A-Z0-9\-_]{2,19}$", clean):
+        return (
+            False,
+            "Special ID must be 3–20 characters using only letters, numbers, '-' or '_'.",
+            "",
+        )
+    return True, "", clean
+
+
+def optimize_pet_photo(photo_bytes, photo_mime):
+    """
+    Validates and optionally resizes an uploaded pet photo to max 800×800 JPEG
+    so shelter.db stays compact and fast on every web device.
+    Returns: (ok: bool, err: str, bytes_or_none, mime_or_none)
+    """
+    if not photo_bytes:
+        return True, "", None, None
+
+    if len(photo_bytes) > MAX_PHOTO_BYTES:
+        return False, "Photo is too large. Maximum allowed size is 5 MB.", None, None
+
+    mime = str(photo_mime or "").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in ALLOWED_PHOTO_MIMES:
+        return False, "Unsupported image format. Upload a JPG, PNG, or WEBP photo.", None, None
+
+    if HAS_PIL:
+        try:
+            with Image.open(io.BytesIO(photo_bytes)) as img:
+                img = ImageOps.exif_transpose(img)
+                if img.mode in ("RGBA", "LA", "P"):
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    rgba = img.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img = bg
+                elif img.mode != "RGB":
+                    img = img.convert("RGB")
+                img.thumbnail((800, 800))
+                out = io.BytesIO()
+                img.save(out, format="JPEG", quality=82, optimize=True)
+                return True, "", out.getvalue(), "image/jpeg"
+        except Exception:
+            return False, "Could not read the uploaded image file. Please try another photo.", None, None
+
+    return True, "", photo_bytes, mime
 
 
 # =============================================================================
@@ -499,8 +687,20 @@ def get_all_users(actor_role="admin"):
 # 5. PET CRUD OPERATIONS
 # =============================================================================
 
-def add_pet(name, species, breed, age, actor_role="admin"):
-    """Admin-only: adds a new pet with status defaulted to 'Available'."""
+def add_pet(
+    name,
+    species,
+    breed,
+    age,
+    actor_role="admin",
+    custom_pet_id="",
+    photo_bytes=None,
+    photo_mime=None,
+):
+    """
+    Admin-only: adds a new pet with optional photo and optional custom Special ID.
+    If custom_pet_id is blank, auto-generates a type-based Special ID (e.g., DOG-1001).
+    """
     allowed, err = _require_admin(actor_role)
     if not allowed:
         return False, err, None
@@ -509,17 +709,49 @@ def add_pet(name, species, breed, age, actor_role="admin"):
     if not is_valid:
         return False, val_err, None
 
+    id_ok, id_err, clean_custom_id = validate_special_pet_id(custom_pet_id)
+    if not id_ok:
+        return False, id_err, None
+
+    photo_ok, photo_err, final_photo, final_mime = optimize_pet_photo(photo_bytes, photo_mime)
+    if not photo_ok:
+        return False, photo_err, None
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        pet_id = _next_id(cursor, "PET", "PET", "pet_id")
+        if clean_custom_id:
+            cursor.execute("SELECT 1 FROM PET WHERE UPPER(pet_id) = ?", (clean_custom_id,))
+            if cursor.fetchone():
+                return (
+                    False,
+                    f"Special ID '{clean_custom_id}' is already in use. Choose another or leave blank to auto-generate.",
+                    None,
+                )
+            pet_id = clean_custom_id
+        else:
+            prefix = get_special_id_prefix(species)
+            pet_id = _next_id(cursor, prefix, "PET", "pet_id")
+
         cursor.execute("""
-            INSERT INTO PET (pet_id, name, species, breed, age, status, created_at)
-            VALUES (?, ?, ?, ?, ?, 'Available', ?)
-        """, (pet_id, name.strip(), species.strip(), breed.strip(), int(age), now))
+            INSERT INTO PET (
+                pet_id, name, species, breed, age, status,
+                photo_data, photo_mime, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, 'Available', ?, ?, ?)
+        """, (
+            pet_id,
+            name.strip(),
+            species.strip(),
+            breed.strip(),
+            int(age),
+            final_photo,
+            final_mime,
+            now,
+        ))
         conn.commit()
-        return True, f"Pet '{name.strip()}' registered successfully with ID: {pet_id}", pet_id
+        return True, f"Pet '{name.strip()}' ({species.strip()}) registered with Special ID: {pet_id}", pet_id
     except sqlite3.Error as e:
         conn.rollback()
         return False, f"Database error while adding pet: {e}", None
@@ -553,8 +785,19 @@ def get_pet_by_id(pet_id):
     return dict(row) if row else None
 
 
-def update_pet(pet_id, name, species, breed, age, status, actor_role="admin"):
-    """Admin-only: updates an existing pet's details and status."""
+def update_pet(
+    pet_id,
+    name,
+    species,
+    breed,
+    age,
+    status,
+    actor_role="admin",
+    photo_bytes=None,
+    photo_mime=None,
+    remove_photo=False,
+):
+    """Admin-only: updates an existing pet's details, status, and optional photo."""
     allowed, err = _require_admin(actor_role)
     if not allowed:
         return False, err
@@ -569,14 +812,36 @@ def update_pet(pet_id, name, species, breed, age, status, actor_role="admin"):
     if status not in ("Available", "Adopted"):
         return False, "Pet status must be either 'Available' or 'Adopted'."
 
+    final_photo = None
+    final_mime = None
+    if photo_bytes:
+        photo_ok, photo_err, final_photo, final_mime = optimize_pet_photo(photo_bytes, photo_mime)
+        if not photo_ok:
+            return False, photo_err
+
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            UPDATE PET
-            SET name = ?, species = ?, breed = ?, age = ?, status = ?
-            WHERE pet_id = ?
-        """, (name.strip(), species.strip(), breed.strip(), int(age), status, pet_id))
+        if photo_bytes:
+            cursor.execute("""
+                UPDATE PET
+                SET name = ?, species = ?, breed = ?, age = ?, status = ?,
+                    photo_data = ?, photo_mime = ?
+                WHERE pet_id = ?
+            """, (name.strip(), species.strip(), breed.strip(), int(age), status, final_photo, final_mime, pet_id))
+        elif remove_photo:
+            cursor.execute("""
+                UPDATE PET
+                SET name = ?, species = ?, breed = ?, age = ?, status = ?,
+                    photo_data = NULL, photo_mime = NULL
+                WHERE pet_id = ?
+            """, (name.strip(), species.strip(), breed.strip(), int(age), status, pet_id))
+        else:
+            cursor.execute("""
+                UPDATE PET
+                SET name = ?, species = ?, breed = ?, age = ?, status = ?
+                WHERE pet_id = ?
+            """, (name.strip(), species.strip(), breed.strip(), int(age), status, pet_id))
         conn.commit()
         return True, f"Pet details for '{pet_id}' updated successfully."
     except sqlite3.Error as e:
@@ -761,6 +1026,7 @@ def get_all_requests(status_filter="All", actor_role="admin"):
             p.breed,
             p.age,
             p.status AS pet_status,
+            p.photo_data AS pet_photo_data,
             a.adopter_id,
             a.name AS adopter_name,
             a.phone AS adopter_phone,
@@ -833,6 +1099,7 @@ def get_request_by_id(request_id):
             p.breed,
             p.age,
             p.status AS pet_status,
+            p.photo_data AS pet_photo_data,
             a.adopter_id,
             a.name AS adopter_name,
             a.phone AS adopter_phone,
