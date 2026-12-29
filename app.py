@@ -83,7 +83,7 @@ def render_pet_cards(pets, columns_per_row=3):
                     st.write(f"**Special ID:** `{pet['pet_id']}`")
                     st.write(f"**Type:** {pet['species']}")
                     st.write(f"**Breed:** {pet['breed']}")
-                    st.write(f"**Age:** {pet['age']} year(s)")
+                    st.write(f"**Age:** {database.format_pet_age(pet.get('age'), pet.get('age_months', 0))}")
                     if pet["status"] == "Available":
                         st.success("Status: Available")
                     else:
@@ -292,11 +292,13 @@ def page_search_pets():
         with card_tab:
             render_pet_cards(results, columns_per_row=3)
         with table_tab:
-            df = pd.DataFrame(results)[
-                ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
+            df = pd.DataFrame(results).copy()
+            df["age_display"] = [
+                database.format_pet_age(r.get("age"), r.get("age_months", 0)) for r in results
             ]
+            df = df[["pet_id", "name", "species", "breed", "age_display", "status", "created_at"]]
             df.columns = [
-                "Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status", "Registered On"
+                "Special ID", "Name", "Type", "Breed", "Age", "Status", "Registered On"
             ]
             st.dataframe(df, width="stretch", hide_index=True)
     else:
@@ -350,8 +352,13 @@ def page_admin_dashboard():
         st.subheader("🐶 Recently Added Pets")
         pets = database.get_all_pets()
         if pets:
-            df_p = pd.DataFrame(pets)[["pet_id", "name", "species", "breed", "age", "status"]].head(5)
-            df_p.columns = ["Pet ID", "Name", "Species", "Breed", "Age", "Status"]
+            recent = pets[:5]
+            df_p = pd.DataFrame(recent).copy()
+            df_p["age_display"] = [
+                database.format_pet_age(r.get("age"), r.get("age_months", 0)) for r in recent
+            ]
+            df_p = df_p[["pet_id", "name", "species", "breed", "age_display", "status"]]
+            df_p.columns = ["Special ID", "Name", "Type", "Breed", "Age", "Status"]
             st.dataframe(df_p, width="stretch", hide_index=True)
         else:
             st.caption("No pets added yet.")
@@ -409,7 +416,11 @@ def page_admin_add_pet():
             name = st.text_input("Pet Name *", placeholder="e.g., Bella, Milo, Rocky")
             breed = st.text_input("Breed *", placeholder="e.g., Golden Retriever, Persian")
         with c2:
-            age = st.number_input("Age (years) *", min_value=0, max_value=50, value=1, step=1)
+            age_c1, age_c2 = st.columns(2)
+            with age_c1:
+                age = st.number_input("Age — Years *", min_value=0, max_value=50, value=0, step=1)
+            with age_c2:
+                age_months = st.number_input("Age — Months *", min_value=0, max_value=11, value=6, step=1)
             custom_pet_id = st.text_input(
                 "Special ID (Optional)",
                 placeholder=f"Leave blank for auto (e.g., {prefix_hint}-1001)",
@@ -426,6 +437,7 @@ def page_admin_add_pet():
                 breed,
                 age,
                 actor_role=current_role(),
+                age_months=age_months,
                 custom_pet_id=custom_pet_id,
                 photo_bytes=photo_bytes,
                 photo_mime=photo_mime,
@@ -457,11 +469,13 @@ def page_admin_view_update_pets():
         with card_tab:
             render_pet_cards(pets, columns_per_row=3)
         with table_tab:
-            df = pd.DataFrame(pets)[
-                ["pet_id", "name", "species", "breed", "age", "status", "created_at"]
+            df = pd.DataFrame(pets).copy()
+            df["age_display"] = [
+                database.format_pet_age(r.get("age"), r.get("age_months", 0)) for r in pets
             ]
+            df = df[["pet_id", "name", "species", "breed", "age_display", "status", "created_at"]]
             df.columns = [
-                "Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status", "Registered On"
+                "Special ID", "Name", "Type", "Breed", "Age", "Status", "Registered On"
             ]
             st.dataframe(df, width="stretch", hide_index=True)
     else:
@@ -510,9 +524,19 @@ def page_admin_view_update_pets():
                 edit_species = st.text_input("Pet Type (Species) *", value=pet_data["species"])
                 edit_breed = st.text_input("Breed *", value=pet_data["breed"])
             with c2:
-                edit_age = st.number_input(
-                    "Age (years) *", min_value=0, max_value=50, value=int(pet_data["age"]), step=1
-                )
+                ea1, ea2 = st.columns(2)
+                with ea1:
+                    edit_age = st.number_input(
+                        "Age — Years *", min_value=0, max_value=50, value=int(pet_data["age"]), step=1
+                    )
+                with ea2:
+                    edit_age_months = st.number_input(
+                        "Age — Months *",
+                        min_value=0,
+                        max_value=11,
+                        value=int(pet_data.get("age_months") or 0),
+                        step=1,
+                    )
                 status_idx = 0 if pet_data["status"] == "Available" else 1
                 edit_status = st.selectbox(
                     "Status *", ["Available", "Adopted"], index=status_idx
@@ -529,6 +553,7 @@ def page_admin_view_update_pets():
                     edit_age,
                     edit_status,
                     actor_role=current_role(),
+                    age_months=edit_age_months,
                     photo_bytes=photo_bytes,
                     photo_mime=photo_mime,
                     remove_photo=remove_photo,
@@ -990,8 +1015,12 @@ def page_user_browse_pets():
         with card_tab:
             render_pet_cards(pets, columns_per_row=3)
         with table_tab:
-            df = pd.DataFrame(pets)[["pet_id", "name", "species", "breed", "age", "status"]]
-            df.columns = ["Special ID", "Name", "Type", "Breed", "Age (Yrs)", "Status"]
+            df = pd.DataFrame(pets).copy()
+            df["age_display"] = [
+                database.format_pet_age(r.get("age"), r.get("age_months", 0)) for r in pets
+            ]
+            df = df[["pet_id", "name", "species", "breed", "age_display", "status"]]
+            df.columns = ["Special ID", "Name", "Type", "Breed", "Age", "Status"]
             st.dataframe(df, width="stretch", hide_index=True)
     else:
         st.info(f"No pets found with status '{status_filter}'.")
@@ -1016,7 +1045,7 @@ def page_user_request_adoption():
         return
 
     pet_map = {
-        f"{p['pet_id']} — {p['name']} ({p['species']}, {p['breed']}, {p['age']} yrs)": p
+        f"{p['pet_id']} — {p['name']} ({p['species']}, {p['breed']}, {database.format_pet_age(p.get('age'), p.get('age_months', 0))})": p
         for p in available_pets
     }
 
@@ -1035,7 +1064,7 @@ def page_user_request_adoption():
             st.write(f"**Special ID:** `{chosen_pet['pet_id']}`")
             st.write(f"**Type:** {chosen_pet['species']}")
             st.write(f"**Breed:** {chosen_pet['breed']}")
-            st.write(f"**Age:** {chosen_pet['age']} year(s)")
+            st.write(f"**Age:** {database.format_pet_age(chosen_pet.get('age'), chosen_pet.get('age_months', 0))}")
 
     with st.form("form_user_adoption_request"):
         st.caption("Note: Duplicate pending requests for the same pet are automatically blocked.")
@@ -1070,13 +1099,17 @@ def page_user_my_requests():
 
     st.subheader(f"Applications ({len(my_reqs)})")
     if my_reqs:
-        df = pd.DataFrame(my_reqs)[[
+        df = pd.DataFrame(my_reqs).copy()
+        df["age_display"] = [
+            database.format_pet_age(r.get("age"), r.get("age_months", 0)) for r in my_reqs
+        ]
+        df = df[[
             "request_id", "request_status", "pet_id", "pet_name",
-            "species", "breed", "age", "pet_status", "request_date",
+            "species", "breed", "age_display", "pet_status", "request_date",
         ]]
         df.columns = [
-            "Request ID", "Decision Status", "Pet ID", "Pet Name",
-            "Species", "Breed", "Age (Yrs)", "Pet Status", "Submitted On",
+            "Request ID", "Decision Status", "Special ID", "Pet Name",
+            "Type", "Breed", "Age", "Pet Status", "Submitted On",
         ]
         st.dataframe(df, width="stretch", hide_index=True)
     else:
