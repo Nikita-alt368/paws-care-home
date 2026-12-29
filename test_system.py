@@ -221,8 +221,48 @@ def run_tests():
         assert database.authenticate_user("admin", "admin123", expected_role="admin")[0]
         print("✓ Test 15: Legacy DB migration preserved rows & added photo columns + USERS.")
 
+        # 16. Rename Admin Username & Add / Remove Multiple Admins
+        database.DB_PATH = os.path.join(temp_dir.name, "test_shelter.db")
+        primary = database.authenticate_user("admin", "Recovered!3", expected_role="admin")[2]
+        # RBAC blocks regular users from admin management
+        assert not database.update_admin_account(primary["user_id"], "hack", "H", "9876543210", "h@x.com", actor_role="user")[0]
+        assert not database.create_admin_account("hackadm", "H", "9876543210", "h@x.com", "pass123", "pass123", actor_role="user")[0]
+        assert database.get_all_admins(actor_role="user") == []
+        assert not database.delete_admin_account(primary["user_id"], "USR-9999", actor_role="user")[0]
+        # Rename 'admin' -> 'nikita_admin'
+        ok_ren, _, renamed = database.update_admin_account(
+            primary["user_id"], "nikita_admin", "Nikita Bhutia", "9876543211", "nikita@example.com", actor_role="admin"
+        )
+        assert ok_ren and renamed["username"] == "nikita_admin"
+        assert not database.authenticate_user("admin", "Recovered!3", expected_role="admin")[0]
+        assert database.authenticate_user("nikita_admin", "Recovered!3", expected_role="admin")[0]
+        # Re-running init_db must NOT recreate default 'admin'
+        database.init_db()
+        assert len(database.get_all_admins(actor_role="admin")) == 1
+        # Secret recovery still finds renamed primary admin
+        assert database.set_admin_password("NewSecret!4", from_secret=True)
+        assert database.authenticate_user("nikita_admin", "NewSecret!4", expected_role="admin")[0]
+        # Create second admin
+        ok_a2, _, adm2 = database.create_admin_account(
+            "jatin_admin", "Jatin Sharma", "9876543212", "jatin@example.com", "Jatin!123", "Jatin!123", actor_role="admin"
+        )
+        assert ok_a2 and adm2["role"] == "admin"
+        assert len(database.get_all_admins(actor_role="admin")) == 2
+        assert database.authenticate_user("jatin_admin", "Jatin!123", expected_role="admin")[0]
+        assert not database.authenticate_user("jatin_admin", "Jatin!123", expected_role="user")[0]
+        # Duplicate username blocked
+        assert not database.create_admin_account(
+            "nikita_admin", "Dup", "9876543213", "dup@example.com", "pass123", "pass123", actor_role="admin"
+        )[0]
+        # Cannot delete self; can delete second admin; cannot delete last admin
+        assert not database.delete_admin_account(renamed["user_id"], renamed["user_id"], actor_role="admin")[0]
+        assert database.delete_admin_account(adm2["user_id"], renamed["user_id"], actor_role="admin")[0]
+        assert len(database.get_all_admins(actor_role="admin")) == 1
+        assert not database.delete_admin_account(renamed["user_id"], "USR-OTHER", actor_role="admin")[0]
+        print("✓ Test 16: Admin username rename, multiple admins, RBAC & delete guards passed.")
+
         print("\n========================================================")
-        print("ALL 15 TEST SUITES PASSED SUCCESSFULLY! (100%)")
+        print("ALL 16 TEST SUITES PASSED SUCCESSFULLY! (100%)")
         print("========================================================")
     finally:
         database.DB_PATH = original_db
