@@ -5,8 +5,6 @@ Module: database.py
 Description: Thread-safe SQLite3 database layer with foreign key enforcement,
              secure password hashing, role-based access control (RBAC),
              unique ID generation, validation, and all CRUD operations.
-Authors: Nikita Bhutia (R56454) & Jatin Sharma (R55730)
-Submitted to: Atul Sir
 =============================================================================
 """
 
