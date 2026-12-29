@@ -162,6 +162,7 @@ def init_db():
             species TEXT NOT NULL,
             breed TEXT NOT NULL,
             age INTEGER NOT NULL,
+            age_months INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'Available'
                 CHECK(status IN ('Available', 'Adopted')),
             photo_data BLOB,
@@ -170,12 +171,14 @@ def init_db():
         );
     """)
 
-    # Safe migration for existing PET tables created before photo support
+    # Safe migration for existing PET tables created before photo / age_months support
     pet_cols = {row[1] for row in cursor.execute("PRAGMA table_info(PET)").fetchall()}
     if "photo_data" not in pet_cols:
         cursor.execute("ALTER TABLE PET ADD COLUMN photo_data BLOB;")
     if "photo_mime" not in pet_cols:
         cursor.execute("ALTER TABLE PET ADD COLUMN photo_mime TEXT;")
+    if "age_months" not in pet_cols:
+        cursor.execute("ALTER TABLE PET ADD COLUMN age_months INTEGER NOT NULL DEFAULT 0;")
 
     # Table 5: SETTINGS (tracks secret password sync & UI overrides)
     cursor.execute("""
@@ -610,8 +613,27 @@ def _require_admin(actor_role):
     return True, ""
 
 
-def validate_pet_inputs(name, species, breed, age):
-    """Validates pet form fields. Returns (is_valid, error_message)."""
+def format_pet_age(years, months=0):
+    """Formats a pet's age nicely using years and months (e.g., '6 months', '1 yr 4 mos')."""
+    try:
+        yrs = max(0, int(years or 0))
+        mos = max(0, int(months or 0))
+    except (ValueError, TypeError):
+        return "Unknown"
+
+    if yrs == 0 and mos == 0:
+        return "Less than 1 month"
+    if yrs == 0:
+        return "1 month" if mos == 1 else f"{mos} months"
+    if mos == 0:
+        return "1 year" if yrs == 1 else f"{yrs} years"
+    yr_label = "yr" if yrs == 1 else "yrs"
+    mo_label = "mo" if mos == 1 else "mos"
+    return f"{yrs} {yr_label} {mos} {mo_label}"
+
+
+def validate_pet_inputs(name, species, breed, age, age_months=0):
+    """Validates pet form fields including age in years (0–50) and months (0–11)."""
     if not name or not str(name).strip():
         return False, "Pet name cannot be empty."
     if not species or not str(species).strip():
@@ -622,11 +644,18 @@ def validate_pet_inputs(name, species, breed, age):
     try:
         age_int = int(age)
         if age_int < 0:
-            return False, "Age must be a non-negative whole number (0 or greater)."
+            return False, "Age (years) must be a non-negative whole number (0 or greater)."
         if age_int > 50:
             return False, "Please enter a realistic age (0 to 50 years)."
     except (ValueError, TypeError):
-        return False, "Age must be a valid whole number."
+        return False, "Age (years) must be a valid whole number."
+
+    try:
+        months_int = int(age_months)
+        if months_int < 0 or months_int > 11:
+            return False, "Age (months) must be a whole number between 0 and 11."
+    except (ValueError, TypeError):
+        return False, "Age (months) must be a valid whole number."
 
     return True, ""
 
@@ -866,19 +895,20 @@ def add_pet(
     breed,
     age,
     actor_role="admin",
+    age_months=0,
     custom_pet_id="",
     photo_bytes=None,
     photo_mime=None,
 ):
     """
-    Admin-only: adds a new pet with optional photo and optional custom Special ID.
-    If custom_pet_id is blank, auto-generates a type-based Special ID (e.g., DOG-1001).
+    Admin-only: adds a new pet with age in years & months, optional photo,
+    and optional custom Special ID (auto-generates e.g. DOG-1001 if blank).
     """
     allowed, err = _require_admin(actor_role)
     if not allowed:
         return False, err, None
 
-    is_valid, val_err = validate_pet_inputs(name, species, breed, age)
+    is_valid, val_err = validate_pet_inputs(name, species, breed, age, age_months=age_months)
     if not is_valid:
         return False, val_err, None
 
@@ -909,16 +939,17 @@ def add_pet(
 
         cursor.execute("""
             INSERT INTO PET (
-                pet_id, name, species, breed, age, status,
+                pet_id, name, species, breed, age, age_months, status,
                 photo_data, photo_mime, created_at
             )
-            VALUES (?, ?, ?, ?, ?, 'Available', ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'Available', ?, ?, ?)
         """, (
             pet_id,
             name.strip(),
             species.strip(),
             breed.strip(),
             int(age),
+            int(age_months),
             final_photo,
             final_mime,
             now,
@@ -966,11 +997,12 @@ def update_pet(
     age,
     status,
     actor_role="admin",
+    age_months=0,
     photo_bytes=None,
     photo_mime=None,
     remove_photo=False,
 ):
-    """Admin-only: updates an existing pet's details, status, and optional photo."""
+    """Admin-only: updates an existing pet's details (age years & months), status, and photo."""
     allowed, err = _require_admin(actor_role)
     if not allowed:
         return False, err
@@ -978,7 +1010,7 @@ def update_pet(
     if not get_pet_by_id(pet_id):
         return False, f"Pet with ID '{pet_id}' was not found."
 
-    is_valid, val_err = validate_pet_inputs(name, species, breed, age)
+    is_valid, val_err = validate_pet_inputs(name, species, breed, age, age_months=age_months)
     if not is_valid:
         return False, val_err
 
@@ -998,23 +1030,26 @@ def update_pet(
         if photo_bytes:
             cursor.execute("""
                 UPDATE PET
-                SET name = ?, species = ?, breed = ?, age = ?, status = ?,
+                SET name = ?, species = ?, breed = ?, age = ?, age_months = ?, status = ?,
                     photo_data = ?, photo_mime = ?
                 WHERE pet_id = ?
-            """, (name.strip(), species.strip(), breed.strip(), int(age), status, final_photo, final_mime, pet_id))
+            """, (
+                name.strip(), species.strip(), breed.strip(),
+                int(age), int(age_months), status, final_photo, final_mime, pet_id,
+            ))
         elif remove_photo:
             cursor.execute("""
                 UPDATE PET
-                SET name = ?, species = ?, breed = ?, age = ?, status = ?,
+                SET name = ?, species = ?, breed = ?, age = ?, age_months = ?, status = ?,
                     photo_data = NULL, photo_mime = NULL
                 WHERE pet_id = ?
-            """, (name.strip(), species.strip(), breed.strip(), int(age), status, pet_id))
+            """, (name.strip(), species.strip(), breed.strip(), int(age), int(age_months), status, pet_id))
         else:
             cursor.execute("""
                 UPDATE PET
-                SET name = ?, species = ?, breed = ?, age = ?, status = ?
+                SET name = ?, species = ?, breed = ?, age = ?, age_months = ?, status = ?
                 WHERE pet_id = ?
-            """, (name.strip(), species.strip(), breed.strip(), int(age), status, pet_id))
+            """, (name.strip(), species.strip(), breed.strip(), int(age), int(age_months), status, pet_id))
         conn.commit()
         return True, f"Pet details for '{pet_id}' updated successfully."
     except sqlite3.Error as e:
@@ -1198,6 +1233,7 @@ def get_all_requests(status_filter="All", actor_role="admin"):
             p.species,
             p.breed,
             p.age,
+            p.age_months,
             p.status AS pet_status,
             p.photo_data AS pet_photo_data,
             a.adopter_id,
@@ -1237,6 +1273,7 @@ def get_requests_for_adopter(adopter_id, status_filter="All"):
             p.species,
             p.breed,
             p.age,
+            p.age_months,
             p.status AS pet_status
         FROM REQUEST r
         JOIN PET p ON r.pet_id = p.pet_id
@@ -1271,6 +1308,7 @@ def get_request_by_id(request_id):
             p.species,
             p.breed,
             p.age,
+            p.age_months,
             p.status AS pet_status,
             p.photo_data AS pet_photo_data,
             a.adopter_id,
@@ -1444,6 +1482,7 @@ def get_adoption_history(include_rejected=False, actor_role="admin"):
             p.species,
             p.breed,
             p.age,
+            p.age_months,
             a.adopter_id,
             a.name AS adopter_name,
             a.phone AS adopter_phone,
