@@ -5,8 +5,6 @@ Module: app.py
 Description: Cross-browser Streamlit web interface (100% Pure Python) with
              separate User and Admin login portals and strict Role-Based
              Access Control (RBAC).
-Authors: Nikita Bhutia (R56454) & Jatin Sharma (R55730)
-Submitted to: Atul Sir
 =============================================================================
 """
 
@@ -260,10 +258,7 @@ def page_login_portals():
                 )
 
     st.divider()
-    st.caption(
-        "Submitted by: **Nikita Bhutia (R56454)** & **Jatin Sharma (R55730)** | "
-        "Submitted to: **Atul Sir** | Stack: Python • Streamlit • SQLite3"
-    )
+    st.caption("🐾 PAWS • CARE • HOME | Stack: Python • Streamlit • SQLite3")
 
 
 # =============================================================================
@@ -880,7 +875,7 @@ def page_admin_security():
             c1, c2 = st.columns(2)
             with c1:
                 edit_username = st.text_input(
-                    "Admin Username *", value=user["username"], placeholder="e.g., nikita_admin"
+                    "Admin Username *", value=user["username"], placeholder="e.g., shelter_admin"
                 )
                 edit_name = st.text_input("Full Name *", value=user["full_name"])
             with c2:
@@ -912,11 +907,11 @@ def page_admin_security():
         with st.form("form_create_admin", clear_on_submit=True):
             c1, c2 = st.columns(2)
             with c1:
-                a_name = st.text_input("Full Name *", placeholder="e.g., Jatin Sharma")
-                a_username = st.text_input("Username *", placeholder="e.g., jatin_admin")
+                a_name = st.text_input("Full Name *", placeholder="e.g., Alex Morgan")
+                a_username = st.text_input("Username *", placeholder="e.g., shelter_mgr")
                 a_phone = st.text_input("Phone (10 digits) *", placeholder="9876543210")
             with c2:
-                a_email = st.text_input("Email Address *", placeholder="jatin@example.com")
+                a_email = st.text_input("Email Address *", placeholder="manager@example.com")
                 a_pass = st.text_input(
                     "Password (min 6 chars) *", type="password", placeholder="Create password"
                 )
@@ -1209,11 +1204,7 @@ def main():
         logout_user()
 
     st.sidebar.divider()
-    st.sidebar.caption(
-        "**Submitted by:**\n- Nikita Bhutia (R56454)\n- Jatin Sharma (R55730)\n\n"
-        "**Submitted to:** Atul Sir\n\n"
-        "**Stack:** Python • Streamlit • SQLite3"
-    )
+    st.sidebar.caption("🐾 **PAWS • CARE • HOME**\n\n**Stack:** Python • Streamlit • SQLite3")
 
     # Dispatch selected page with strict role separation
     if user["role"] == "admin":
