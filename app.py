@@ -233,7 +233,7 @@ def page_login_portals():
         )
 
         with st.form("form_admin_login"):
-            a_username = st.text_input("Admin Username", placeholder="admin")
+            a_username = st.text_input("Admin Username", placeholder="e.g., admin or your custom username")
             a_password = st.text_input(
                 "Admin Password", type="password", placeholder="Enter admin password"
             )
@@ -254,8 +254,8 @@ def page_login_portals():
                 st.write(f"**Username:** `{database.DEFAULT_ADMIN_USERNAME}`")
                 st.write("**Password:** `admin123`")
                 st.caption(
-                    "Security Tip: Sign in and change this immediately from "
-                    "**Change Password** in the Admin sidebar (or set `SHELTER_ADMIN_PASSWORD` "
+                    "Security Tip: Sign in and customize this immediately from "
+                    "**Admin Security & Admins** in the sidebar (or set `SHELTER_ADMIN_PASSWORD` "
                     "in Streamlit Secrets)."
                 )
 
@@ -792,37 +792,151 @@ def page_admin_users():
         st.info("No accounts found.")
 
 
-def page_admin_change_password():
-    """Admin-only page to securely change the Administrator password."""
+def page_admin_security():
+    """
+    Admin-only security center:
+      - Tab 1: Change Password
+      - Tab 2: Change My Username & Profile Info
+      - Tab 3: Add New Admin & Manage Existing Admins
+    """
     if not require_role("admin"):
         return
 
     user = current_user()
-    st.title("🔐 Change Admin Password")
+    st.title("🔐 Admin Security & Admins")
     st.caption(
-        f"Updating password for Administrator account **`@{user['username']}`**. "
-        "Password changes stay saved in the database across page reruns."
+        f"Signed in as **`{user['full_name']}`** (`@{user['username']}`) • "
+        "Change your password, rename your username, or add additional Administrators."
     )
     st.divider()
     show_flash_alerts()
 
-    with st.form("form_change_admin_password", clear_on_submit=True):
-        cur_pw = st.text_input("Current Password *", type="password", placeholder="Enter current password")
-        new_pw = st.text_input("New Password (min 6 characters) *", type="password", placeholder="Enter new password")
-        confirm_pw = st.text_input("Confirm New Password *", type="password", placeholder="Re-enter new password")
+    pw_tab, profile_tab, admins_tab = st.tabs([
+        "🔑 Change Password",
+        "✏️ Change My Username",
+        "➕ Add / Manage Admins",
+    ])
 
-        if st.form_submit_button("🔒 Update Admin Password", type="primary"):
-            ok, msg = database.change_password(user["user_id"], cur_pw, new_pw, confirm_pw)
-            if ok:
-                flash_and_rerun("success", msg)
-            else:
-                st.error(msg)
+    # --- TAB 1: CHANGE PASSWORD ---
+    with pw_tab:
+        st.subheader("Change My Admin Password")
+        with st.form("form_change_admin_password", clear_on_submit=True):
+            cur_pw = st.text_input(
+                "Current Password *", type="password", placeholder="Enter current password"
+            )
+            new_pw = st.text_input(
+                "New Password (min 6 characters) *", type="password", placeholder="Enter new password"
+            )
+            confirm_pw = st.text_input(
+                "Confirm New Password *", type="password", placeholder="Re-enter new password"
+            )
 
-    st.info(
-        "💡 **Tip for Live Hosting (Streamlit Community Cloud):** For a permanent password "
-        "that survives cloud restarts/sleep, also set `SHELTER_ADMIN_PASSWORD` in "
-        "**Manage app → ⋮ → Settings → Secrets**."
-    )
+            if st.form_submit_button("🔒 Update Admin Password", type="primary"):
+                ok, msg = database.change_password(user["user_id"], cur_pw, new_pw, confirm_pw)
+                if ok:
+                    flash_and_rerun("success", msg)
+                else:
+                    st.error(msg)
+
+        st.info(
+            "💡 **Live Hosting Tip:** On Streamlit Community Cloud, changes made here stay saved "
+            "while the app runs. For a permanent password across cloud restarts/sleep, also set "
+            "`SHELTER_ADMIN_PASSWORD` in **Manage app → ⋮ → Settings → Secrets**."
+        )
+
+    # --- TAB 2: CHANGE USERNAME & INFO ---
+    with profile_tab:
+        st.subheader("Change My Admin Username & Details")
+        st.write(
+            "Pick any unique username (3–20 characters: lowercase letters, numbers, or `_`). "
+            "You will stay logged in right away and use the new username next time you sign in."
+        )
+        with st.form("form_update_admin_account"):
+            c1, c2 = st.columns(2)
+            with c1:
+                edit_username = st.text_input(
+                    "Admin Username *", value=user["username"], placeholder="e.g., nikita_admin"
+                )
+                edit_name = st.text_input("Full Name *", value=user["full_name"])
+            with c2:
+                edit_phone = st.text_input("Phone (10 digits) *", value=user["phone"])
+                edit_email = st.text_input("Email Address *", value=user["email"])
+
+            if st.form_submit_button("💾 Save Admin Username & Info", type="primary"):
+                ok, msg, updated = database.update_admin_account(
+                    user["user_id"],
+                    edit_username,
+                    edit_name,
+                    edit_phone,
+                    edit_email,
+                    actor_role=current_role(),
+                )
+                if ok and updated:
+                    st.session_state["auth_user"] = updated
+                    flash_and_rerun("success", msg)
+                else:
+                    st.error(msg)
+
+    # --- TAB 3: ADD / MANAGE MULTIPLE ADMINS ---
+    with admins_tab:
+        st.subheader("Add a New Administrator")
+        st.write(
+            "Grant full Admin Portal access (Add/Update Pets, Approve/Reject Requests, Manage Admins) "
+            "to a teammate or teacher."
+        )
+        with st.form("form_create_admin", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            with c1:
+                a_name = st.text_input("Full Name *", placeholder="e.g., Jatin Sharma")
+                a_username = st.text_input("Username *", placeholder="e.g., jatin_admin")
+                a_phone = st.text_input("Phone (10 digits) *", placeholder="9876543210")
+            with c2:
+                a_email = st.text_input("Email Address *", placeholder="jatin@example.com")
+                a_pass = st.text_input(
+                    "Password (min 6 chars) *", type="password", placeholder="Create password"
+                )
+                a_confirm = st.text_input(
+                    "Confirm Password *", type="password", placeholder="Re-enter password"
+                )
+
+            if st.form_submit_button("➕ Create Admin Account", type="primary"):
+                ok, msg, _ = database.create_admin_account(
+                    a_username, a_name, a_phone, a_email, a_pass, a_confirm,
+                    actor_role=current_role(),
+                )
+                if ok:
+                    flash_and_rerun("success", msg)
+                else:
+                    st.error(msg)
+
+        st.divider()
+        admins = database.get_all_admins(actor_role=current_role())
+        st.subheader(f"🛡️ Current Administrators ({len(admins)})")
+
+        for adm in admins:
+            is_self = adm["user_id"] == user["user_id"]
+            with st.container(border=True):
+                ac1, ac2 = st.columns([3, 1])
+                with ac1:
+                    badge = " *(You)*" if is_self else ""
+                    st.markdown(f"**{adm['full_name']}** (`@{adm['username']}`){badge}")
+                    st.caption(
+                        f"ID: `{adm['user_id']}` • Phone: {adm['phone']} • "
+                        f"Email: {adm['email']} • Created: {adm['created_at']}"
+                    )
+                with ac2:
+                    if not is_self and len(admins) > 1:
+                        if st.button(
+                            "🗑️ Remove",
+                            key=f"del_admin_{adm['user_id']}",
+                            width="stretch",
+                        ):
+                            ok, msg = database.delete_admin_account(
+                                adm["user_id"], user["user_id"], actor_role=current_role()
+                            )
+                            flash_and_rerun("success" if ok else "error", msg)
+                    else:
+                        st.caption("Protected" if is_self else "Last Admin")
 
 
 # =============================================================================
@@ -1043,7 +1157,7 @@ def main():
             "Staff Review (Approve/Reject)",
             "Adoption History",
             "Registered Accounts",
-            "Change Password",
+            "Admin Security & Admins",
         ]
         choice = st.sidebar.radio("Admin Menu:", admin_menu, key="nav_admin")
     else:
@@ -1081,7 +1195,7 @@ def main():
             "Staff Review (Approve/Reject)": page_admin_staff_review,
             "Adoption History": page_admin_adoption_history,
             "Registered Accounts": page_admin_users,
-            "Change Password": page_admin_change_password,
+            "Admin Security & Admins": page_admin_security,
         }
     else:
         routes = {
